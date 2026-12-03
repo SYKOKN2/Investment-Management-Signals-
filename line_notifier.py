@@ -1,19 +1,17 @@
 """
-ProFlow Signal v5 — Confirmed US Market Close Engine, Institutional Narrative Generator & Concise 5-Point LINE Notifier
+ProFlow Signal v6 — Full Auto-Updating Cloud Engine (Macro + Individual "プロの目線" + Top 5 Picks + LINE Notifier)
 Runs on GitHub Actions twice daily (morning after US market close & night after Asia close / Europe trade) + workflow_dispatch.
 
-Key Upgrades in v5:
-1) Dual-source Official US Market Close fetcher (Yahoo Finance Daily Chart API + TradingView Scanner fallback)
-   for S&P 500 (^GSPC), Nasdaq 100 (^NDX), NY Dow (^DJI), SOX (^SOX), VIX (^VIX), and US 10Y Yield (^TNX).
-   Guarantees exact 16:00 EST official closing prices & daily % changes in the morning LINE push, immune to
-   futures/FX midnight rollover or London LSE (16:30 UTC) early-close distortion.
-2) Session-aware Macro Narrative Generator ("市場の大きな流れ"):
-   - Morning edition: Anchored on confirmed Wall Street closing flows, rates/FX/commodities, overnight news catalysts,
-     and actionable spillover to Tokyo/SGX & LSE UCITS ETFs (SPYL/VWRA).
-   - Night edition: Anchored on confirmed Tokyo/SGX closes, live European/LSE trade, and NY pre-market setup.
-   - Optional Gemini API upgrade if GEMINI_API_KEY is set in GitHub Secrets (zero API key required by default).
-3) Fixed HTML regex for `macroOverview` so `index.html` updates `市場の大きな流れ` reliably on every single run regardless of JSON indentation.
-4) Redesigned LINE Push Notification: Narrative-first ("市場の大きな流れ" main story) + strictly 5 notable highlights ("特筆すべき5点").
+Key Upgrades in v6 (over v5):
+1) Dynamic "プロの目線（3大ファクター分析）" (`lenses.flow`, `lenses.cta`, `lenses.macro`) & `nextAction` for ALL 33 symbols:
+   - Updates twice daily based on live TradingView price, volume ratio, RSI(14), 20/50/200SMA, 1W 50EMA, VIX, US10Y, and FX.
+   - Automatically calculates concrete limit-order zones (第1弾・第2弾の指値目安) from live moving averages.
+   - Cleans `subtitle` so no stale dates or personal holding numbers appear in the public dashboard.
+2) Dynamic "🏆 今買うべき5選" (`pickIds` in `index.html`):
+   - Automatically scores and ranks the top 5 buy/accumulate opportunities across equities, ETFs, and bonds on every run.
+3) Retains all v5 upgrades:
+   - Dual-source Official US Market Close fetcher (Yahoo Finance + TradingView) for accurate morning US close numbers.
+   - Narrative-first LINE push notification ("市場の大きな流れ" + strictly 5 notable highlights).
 """
 import json
 import os
@@ -24,39 +22,39 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 
 SYMBOLS = {
-    "SPYL":   {"tv": "LSE:SPYL",      "name": "SPYL (超低コストS&P)", "unit": "USD", "cat": "STOCK", "market": "LSE"},
-    "QQQM":   {"tv": "NASDAQ:QQQM",   "name": "QQQM (Nasdaq100)",    "unit": "USD", "cat": "STOCK", "market": "US"},
-    "FLIN":   {"tv": "AMEX:FLIN",     "name": "FLIN (インド株)",      "unit": "USD", "cat": "STOCK", "market": "US"},
-    "UAE":    {"tv": "NASDAQ:UAE",    "name": "UAE (中東UAE株)",      "unit": "USD", "cat": "STOCK", "market": "US"},
-    "CIBR":   {"tv": "NASDAQ:CIBR",   "name": "CIBR (サイバー)",      "unit": "USD", "cat": "STOCK", "market": "US"},
-    "XLV":    {"tv": "AMEX:XLV",      "name": "XLV (ヘルスケア)",     "unit": "USD", "cat": "STOCK", "market": "US"},
-    "XLP":    {"tv": "AMEX:XLP",      "name": "XLP (生活必需品)",     "unit": "USD", "cat": "STOCK", "market": "US"},
-    "RSP":    {"tv": "AMEX:RSP",      "name": "RSP (S&P均等加重)",    "unit": "USD", "cat": "STOCK", "market": "US"},
-    "8058":   {"tv": "TSE:8058",      "name": "三菱商事",             "unit": "JPY", "cat": "STOCK", "market": "JP"},
-    "D05":    {"tv": "SGX:D05",       "name": "DBS銀行",              "unit": "SGD", "cat": "STOCK", "market": "SG"},
-    "AMZN":   {"tv": "NASDAQ:AMZN",   "name": "Amazon",               "unit": "USD", "cat": "STOCK", "market": "US"},
-    "SPCX":   {"tv": "NASDAQ:SPCX",   "name": "SpaceX",               "unit": "USD", "cat": "STOCK", "market": "US"},
-    "TSLA":   {"tv": "NASDAQ:TSLA",   "name": "Tesla",                "unit": "USD", "cat": "STOCK", "market": "US"},
-    "GOOG":   {"tv": "NASDAQ:GOOG",   "name": "Google",               "unit": "USD", "cat": "STOCK", "market": "US"},
-    "IVV":    {"tv": "AMEX:IVV",      "name": "IVV (米S&P500)",       "unit": "USD", "cat": "STOCK", "market": "US"},
-    "CSPX":   {"tv": "LSE:CSPX",      "name": "CSPX (LSE S&P)",       "unit": "USD", "cat": "STOCK", "market": "LSE"},
-    "VHVE":   {"tv": "LSE:VHVE",      "name": "VHVE (先進国)",        "unit": "USD", "cat": "STOCK", "market": "LSE"},
-    "VWRA":   {"tv": "LSE:VWRA",      "name": "VWRA (全世界)",        "unit": "USD", "cat": "STOCK", "market": "LSE"},
-    "SOXX":   {"tv": "NASDAQ:SOXX",   "name": "SOXX (米半導体)",      "unit": "USD", "cat": "STOCK", "market": "US"},
-    "FGM":    {"tv": "NASDAQ:FGM",    "name": "FGM (独ETF)",          "unit": "USD", "cat": "STOCK", "market": "US"},
-    "O39":    {"tv": "SGX:O39",       "name": "OCBC銀行",             "unit": "SGD", "cat": "STOCK", "market": "SG"},
-    "1364":   {"tv": "TSE:1364",      "name": "1364 (JPX400)",        "unit": "JPY", "cat": "STOCK", "market": "JP"},
-    "1475":   {"tv": "TSE:1475",      "name": "1475 (TOPIX)",         "unit": "JPY", "cat": "STOCK", "market": "JP"},
-    "1329":   {"tv": "TSE:1329",      "name": "1329 (日経225)",       "unit": "JPY", "cat": "STOCK", "market": "JP"},
-    "TLT":    {"tv": "NASDAQ:TLT",    "name": "TLT (米20年超国債)",   "unit": "USD", "cat": "MACRO", "market": "US"},
-    "IEF":    {"tv": "NASDAQ:IEF",    "name": "IEF (米7-10年国債)",   "unit": "USD", "cat": "MACRO", "market": "US"},
-    "GOLD":   {"tv": "TVC:GOLD",      "name": "GOLD (金スポット)",    "unit": "USD", "cat": "MACRO", "market": "MACRO"},
-    "USOIL":  {"tv": "NYMEX:CL1!",    "name": "WTI原油",              "unit": "USD", "cat": "MACRO", "market": "MACRO"},
-    "CPER":   {"tv": "AMEX:CPER",     "name": "CPER (銅ETF)",         "unit": "USD", "cat": "MACRO", "market": "US"},
-    "DXY":    {"tv": "TVC:DXY",       "name": "DXY (米ドル指数)",     "unit": "INDEX","cat": "MACRO", "market": "MACRO"},
-    "USDJPY": {"tv": "FX:USDJPY",     "name": "USD/JPY (ドル円)",     "unit": "JPY", "cat": "MACRO", "market": "FX"},
-    "USDSGD": {"tv": "FX_IDC:USDSGD", "name": "USD/SGD (ドルSGD)",    "unit": "SGD", "cat": "MACRO", "market": "FX"},
-    "SGDJPY": {"tv": "FX_IDC:SGDJPY", "name": "SGD/JPY (SGD円)",      "unit": "JPY", "cat": "MACRO", "market": "FX"},
+    "SPYL":   {"tv": "LSE:SPYL",      "name": "SPYL (超低コストS&P)", "unit": "USD", "cat": "STOCK", "market": "LSE",   "desc": "SPDR S&P 500 UCITS ETF (Acc) • アイルランド籍 • 経費率 0.03%"},
+    "QQQM":   {"tv": "NASDAQ:QQQM",   "name": "QQQM (Nasdaq100)",    "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Invesco NASDAQ 100 ETF • 米ハイテク100 • 経費率 0.15%"},
+    "FLIN":   {"tv": "AMEX:FLIN",     "name": "FLIN (インド株)",      "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Franklin FTSE India ETF • 高成長インド株 • 経費率 0.19%"},
+    "UAE":    {"tv": "NASDAQ:UAE",    "name": "UAE (中東UAE株)",      "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "iShares MSCI UAE ETF • ドルペッグ高配当・オイルマネー"},
+    "CIBR":   {"tv": "NASDAQ:CIBR",   "name": "CIBR (サイバー)",      "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "First Trust NASDAQ Cybersecurity ETF • 防衛・AIセキュリティ"},
+    "XLV":    {"tv": "AMEX:XLV",      "name": "XLV (ヘルスケア)",     "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Health Care Select Sector SPDR • ディフェンシブ・経費率 0.08%"},
+    "XLP":    {"tv": "AMEX:XLP",      "name": "XLP (生活必需品)",     "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Consumer Staples Select Sector SPDR • WMT/COST中心・経費率 0.08%"},
+    "RSP":    {"tv": "AMEX:RSP",      "name": "RSP (S&P均等加重)",    "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Invesco S&P 500 Equal Weight ETF • 非ハイテク分散・経費率 0.20%"},
+    "8058":   {"tv": "TSE:8058",      "name": "三菱商事",             "unit": "JPY", "cat": "STOCK", "market": "JP",    "desc": "総合商社トップ • 高還元バリュー株・自社株買い推進"},
+    "D05":    {"tv": "SGX:D05",       "name": "DBS銀行",              "unit": "SGD", "cat": "STOCK", "market": "SG",    "desc": "東南アジア最大手銀 • 高配当5%超・SGD最強コア株"},
+    "AMZN":   {"tv": "NASDAQ:AMZN",   "name": "Amazon",               "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "AWS・クラウド＆米小売インフラの王者"},
+    "SPCX":   {"tv": "NASDAQ:SPCX",   "name": "SpaceX",               "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "宇宙・衛星通信セクター関連プロキシ"},
+    "TSLA":   {"tv": "NASDAQ:TSLA",   "name": "Tesla",                "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "EV・自動運転・エネルギー貯蔵（高ボラ成長枠）"},
+    "GOOG":   {"tv": "NASDAQ:GOOG",   "name": "Google",               "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "Alphabet Inc. • 検索・YouTube・AI/クラウド"},
+    "IVV":    {"tv": "AMEX:IVV",      "name": "IVV (米S&P500)",       "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "iShares Core S&P 500 ETF • 米国上場・経費率 0.03%"},
+    "CSPX":   {"tv": "LSE:CSPX",      "name": "CSPX (LSE S&P)",       "unit": "USD", "cat": "STOCK", "market": "LSE",   "desc": "iShares Core S&P 500 UCITS (Acc) • アイルランド籍・経費率 0.07%"},
+    "VHVE":   {"tv": "LSE:VHVE",      "name": "VHVE (先進国)",        "unit": "USD", "cat": "STOCK", "market": "LSE",   "desc": "Vanguard FTSE Developed World UCITS (Acc) • 経費率 0.12%"},
+    "VWRA":   {"tv": "LSE:VWRA",      "name": "VWRA (全世界)",        "unit": "USD", "cat": "STOCK", "market": "LSE",   "desc": "Vanguard FTSE All-World UCITS (Acc) • アイルランド籍・経費率 0.16%"},
+    "SOXX":   {"tv": "NASDAQ:SOXX",   "name": "SOXX (米半導体)",      "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "iShares Semiconductor ETF • AI半導体セクター指標"},
+    "FGM":    {"tv": "NASDAQ:FGM",    "name": "FGM (独ETF)",          "unit": "USD", "cat": "STOCK", "market": "US",    "desc": "First Trust Germany AlphaDEX • 欧州・ドイツ主力株"},
+    "O39":    {"tv": "SGX:O39",       "name": "OCBC銀行",             "unit": "SGD", "cat": "STOCK", "market": "SG",    "desc": "シンガポール3大メガバンク • 堅牢資本＆高配当"},
+    "1364":   {"tv": "TSE:1364",      "name": "1364 (JPX400)",        "unit": "JPY", "cat": "STOCK", "market": "JP",    "desc": "iシェアーズ JPX日経400 ETF • ROE重視日本株"},
+    "1475":   {"tv": "TSE:1475",      "name": "1475 (TOPIX)",         "unit": "JPY", "cat": "STOCK", "market": "JP",    "desc": "iシェアーズ・コア TOPIX ETF • 経費率 0.0495%"},
+    "1329":   {"tv": "TSE:1329",      "name": "1329 (日経225)",       "unit": "JPY", "cat": "STOCK", "market": "JP",    "desc": "iシェアーズ・コア 日経225 ETF • 日本大型株指標"},
+    "TLT":    {"tv": "NASDAQ:TLT",    "name": "TLT (米20年超国債)",   "unit": "USD", "cat": "MACRO", "market": "US",    "desc": "iShares 20+ Year Treasury Bond ETF • 株安ヘッジ＆高利回り"},
+    "IEF":    {"tv": "NASDAQ:IEF",    "name": "IEF (米7-10年国債)",   "unit": "USD", "cat": "MACRO", "market": "US",    "desc": "iShares 7-10 Year Treasury Bond ETF • 中長期米国債"},
+    "GOLD":   {"tv": "TVC:GOLD",      "name": "GOLD (金スポット)",    "unit": "USD", "cat": "MACRO", "market": "MACRO", "desc": "Spot Gold (USD/oz) • インフレ＆地政学ヘッジ"},
+    "USOIL":  {"tv": "NYMEX:CL1!",    "name": "WTI原油",              "unit": "USD", "cat": "MACRO", "market": "MACRO", "desc": "WTI Crude Oil Futures • インフレ・景気先行指標"},
+    "CPER":   {"tv": "AMEX:CPER",     "name": "CPER (銅ETF)",         "unit": "USD", "cat": "MACRO", "market": "US",    "desc": "United States Copper Index Fund • Dr. Copper 景気指標"},
+    "DXY":    {"tv": "TVC:DXY",       "name": "DXY (米ドル指数)",     "unit": "INDEX","cat": "MACRO", "market": "MACRO", "desc": "U.S. Dollar Index • 世界のドル流動性指標"},
+    "USDJPY": {"tv": "FX:USDJPY",     "name": "USD/JPY (ドル円)",     "unit": "JPY", "cat": "MACRO", "market": "FX",    "desc": "米ドル / 日本円 • 日米金利差＆日銀政策指標"},
+    "USDSGD": {"tv": "FX_IDC:USDSGD", "name": "USD/SGD (ドルSGD)",    "unit": "SGD", "cat": "MACRO", "market": "FX",    "desc": "米ドル / シンガポールドル • MAS金融政策指標"},
+    "SGDJPY": {"tv": "FX_IDC:SGDJPY", "name": "SGD/JPY (SGD円)",      "unit": "JPY", "cat": "MACRO", "market": "FX",    "desc": "シンガポールドル / 日本円 • アジア通貨クロス"},
 }
 
 EXTRA_TICKERS = [
@@ -107,7 +105,7 @@ def fetch_us_official_close(live_data, extra_data):
     """
     Fetches official completed US daily closing prices & % changes from Yahoo Finance Chart API
     for S&P 500 (^GSPC), Nasdaq 100 (^NDX), Dow (^DJI), SOX (^SOX), VIX (^VIX), and US10Y (^TNX),
-    with automatic fallback to TradingView US cash/ETF benchmarks (SP:SPX/IVV, NASDAQ:NDX/QQQM, TVC:DJI, SOXX).
+    with automatic fallback to TradingView US cash/ETF benchmarks.
     """
     yf_map = {
         "SPX": "^GSPC",
@@ -139,27 +137,16 @@ def fetch_us_official_close(live_data, extra_data):
                 _, prev_c = valid_pairs[-2]
                 chg_pct = ((last_c - prev_c) / prev_c) * 100.0 if prev_c else 0.0
                 trade_dt = datetime.fromtimestamp(last_ts, tz=tz_est).strftime("%m/%d")
-                results[key] = {
-                    "close": float(last_c),
-                    "change": float(chg_pct),
-                    "date": trade_dt,
-                    "source": "YF"
-                }
+                results[key] = {"close": float(last_c), "change": float(chg_pct), "date": trade_dt, "source": "YF"}
             elif len(valid_pairs) == 1:
                 last_ts, last_c = valid_pairs[-1]
                 prev_c = r0.get("meta", {}).get("chartPreviousClose") or last_c
                 chg_pct = ((last_c - prev_c) / prev_c) * 100.0 if prev_c else 0.0
                 trade_dt = datetime.fromtimestamp(last_ts, tz=tz_est).strftime("%m/%d")
-                results[key] = {
-                    "close": float(last_c),
-                    "change": float(chg_pct),
-                    "date": trade_dt,
-                    "source": "YF"
-                }
+                results[key] = {"close": float(last_c), "change": float(chg_pct), "date": trade_dt, "source": "YF"}
         except Exception as e:
             print(f"Yahoo Finance fallback notice for {yf_sym}: {e}")
 
-    # Fallback / cross-fill from TradingView US tickers so data is NEVER missing
     def tv_fallback(tv_extra_key, live_sym_key, default_close):
         d = extra_data.get(tv_extra_key, {}) if tv_extra_key else {}
         if not d or d.get("close") is None:
@@ -343,6 +330,208 @@ def evaluate_pro_signal(sym_id, d):
     )
 
 
+def build_symbol_lenses_and_action(sym_id, meta, d, extra_data, live_data, now_str):
+    """
+    Dynamically generates fresh institutional 'プロの目線（3大ファクター分析）'
+    and concrete limit-order 'nextAction' for each individual symbol on every run.
+    """
+    unit = meta["unit"]
+    market = meta["market"]
+    cat = meta["cat"]
+    close = d["close"]
+    chg = d.get("change") or 0.0
+    rsi = d.get("RSI")
+    sma20 = d.get("SMA20")
+    sma50 = d.get("SMA50")
+    sma200 = d.get("SMA200")
+    ema50_1w = d.get("EMA50|1W")
+    perf_w = d.get("Perf.W")
+    perf_1m = d.get("Perf.1M")
+    vol = d.get("volume")
+    avg_vol = d.get("average_volume_30d_calc")
+    vol_ratio = (vol / avg_vol) if (vol and avg_vol and avg_vol > 0) else None
+
+    vix = extra_data.get("TVC:VIX", {}).get("close") or 20.0
+    us10 = extra_data.get("TVC:US10Y", {}).get("close") or 4.50
+    jp10 = extra_data.get("TVC:JP10Y", {}).get("close") or 2.65
+    uj = live_data.get("USDJPY", {}).get("close") or 159.0
+    usgd = live_data.get("USDSGD", {}).get("close") or 1.2900
+
+    p_str = fmt_price(close, unit, sym_id)
+    w_str = f"{perf_w:+.2f}%" if perf_w is not None else "-"
+    m1_str = f"{perf_1m:+.2f}%" if perf_1m is not None else "-"
+    vol_str = f"{vol_ratio:.2f}x" if vol_ratio is not None else "通常水準"
+
+    # 1. Flow lens (① 資金フロー)
+    if vol_ratio is not None and vol_ratio >= 1.25 and chg > 0:
+        flow_h = f"出来高伴う大口資金流入（直近 {chg:+.2f}% / 出来高 {vol_str}）"
+        flow_tag = f"出来高 {vol_str} 買い優勢"
+        flow_b = f"30日平均比 {vol_str} の商いを伴って上昇しており、機関投資家の実需買い・買い戻しが確認できます（5日 {w_str} / 1ヶ月 {m1_str}）。"
+    elif vol_ratio is not None and vol_ratio >= 1.25 and chg < 0:
+        flow_h = f"出来高増での売り圧力・需給整理（{chg:+.2f}% / 出来高 {vol_str}）"
+        flow_tag = f"出来高 {vol_str} 調整中"
+        flow_b = f"平均比 {vol_str} の出来高を伴う調整局面（5日 {w_str} / 1ヶ月 {m1_str}）。投げ売りが一巡しRSIが低下した帯でのみ分割指値が有効です。"
+    elif chg >= 1.5:
+        flow_h = f"直近 {chg:+.2f}% の自律反発・リスクオン資金が回帰"
+        flow_tag = f"1M {m1_str} / 短期反発"
+        flow_b = f"短期的な買い戻しが優勢（5日 {w_str} / 1ヶ月 {m1_str}）。急騰日に高値追いせず、押し目待ちの姿勢がプロの鉄則です。"
+    elif chg <= -1.5:
+        flow_h = f"利益確定・リスクオフの調整売り（直近 {chg:+.2f}%）"
+        flow_tag = f"1M {m1_str} / 押し目探り"
+        flow_b = f"直近セッションは {chg:+.2f}% 下落（5日 {w_str} / 1ヶ月 {m1_str}）。パニック売りでサポート帯へ接近したタイミングを冷静に拾う構えです。"
+    else:
+        flow_h = f"需給は均衡・レンジ内で次のカタリスト待ち（{chg:+.2f}%）"
+        flow_tag = f"5D {w_str} / 1M {m1_str}"
+        flow_b = f"過度な資金流出入はなく落ち着いた推移（出来高 {vol_str}・5日 {w_str}・1ヶ月 {m1_str}）。重要移動平均線付近での指値待機が適しています。"
+
+    # 2. CTA / Technical lens (② チャート)
+    sma20_s = fmt_price(sma20, unit, sym_id) if sma20 else "-"
+    sma50_s = fmt_price(sma50, unit, sym_id) if sma50 else "-"
+    sma200_s = fmt_price(sma200, unit, sym_id) if sma200 else fmt_price(ema50_1w, unit, sym_id)
+    long_ma_name = "200日線(SMA)" if sma200 else "週足50EMA"
+    long_ma_val = sma200 or ema50_1w
+    rsi_s = f"{rsi:.1f}" if rsi is not None else "-"
+
+    if long_ma_val and close >= long_ma_val:
+        dist_200 = ((close - long_ma_val) / long_ma_val) * 100.0
+        ma_pos = f"{long_ma_name}({sma200_s})を +{dist_200:.1f}% 上回る長期上昇基調"
+    elif long_ma_val:
+        dist_200 = ((close - long_ma_val) / long_ma_val) * 100.0
+        ma_pos = f"{long_ma_name}({sma200_s})を {dist_200:.1f}% 下回る底固め局面"
+    else:
+        ma_pos = "長期移動平均データを計測中"
+
+    if rsi is not None and rsi <= 32:
+        cta_h = f"売られすぎ圏到達（RSI {rsi_s}）・反発期待ゾーン"
+        cta_tag = f"RSI {rsi_s} 売られすぎ"
+    elif rsi is not None and rsi >= 70:
+        cta_h = f"短期過熱ゾーン（RSI {rsi_s}）・押し目形成待ち"
+        cta_tag = f"RSI {rsi_s} 過熱注意"
+    elif sma20 and close >= sma20:
+        cta_h = f"20日線({sma20_s})を上抜け維持・トレンド良好（RSI {rsi_s}）"
+        cta_tag = f"20SMA上 / RSI {rsi_s}"
+    else:
+        cta_h = f"20日線({sma20_s})の攻防（RSI {rsi_s}）"
+        cta_tag = f"RSI {rsi_s} / 調整"
+
+    cta_b = f"現在値 {p_str} は {ma_pos}。短期の目安となる日足20SMAは {sma20_s}、中期50SMAは {sma50_s} に位置しています（{now_str[:10]}時点）。"
+
+    # 3. Macro lens (③ マクロ・指標)
+    if market == "JP":
+        macro_h = f"ドル円 {uj:.2f}円・日本10年債 {jp10:.2f}% 下の国内バリュー環境"
+        macro_tag = f"USD/JPY {uj:.2f}"
+        macro_b = f"日銀の利上げ観測（日本10年債 {jp10:.2f}%）と為替 {uj:.2f}円 のバランスが業績・バリュエーションを左右する環境です。"
+    elif market == "SG":
+        macro_h = f"堅調なSGD（USD/SGD {usgd:.4f}）× 高配当インカム優位"
+        macro_tag = f"USD/SGD {usgd:.4f}"
+        macro_b = f"シンガポールT-Bill利回り低下のなか、年率5%前後の配当と強固な通貨SGDの恩恵を受けやすいポジションです。"
+    elif market == "LSE":
+        macro_h = f"アイルランド籍UCITS（配当源泉税15%・米遺産税0%・自動再投資）"
+        macro_tag = "税制優遇コア"
+        macro_b = f"米10年債 {us10:.2f}%・VIX {vix:.1f} の環境下でも、配当自動再投資かつ超低コストのUCITS構造が長期複利を最大化します。"
+    elif sym_id in ("TLT", "IEF"):
+        macro_h = f"米10年債利回り {us10:.3f}% 連動・株安ヘッジ＆インカム枠"
+        macro_tag = f"US10Y {us10:.2f}%"
+        macro_b = f"米長期金利 {us10:.3f}% の水準では高い利回りをロックインしつつ、VIX({vix:.1f})再上昇時のクッションとして機能します。"
+    elif cat == "MACRO":
+        macro_h = f"クロスアセット指標（VIX {vix:.1f} / 米10年債 {us10:.2f}% / ドル円 {uj:.2f}）"
+        macro_tag = "マクロ先行指標"
+        macro_b = f"株式市場（S&P500・半導体）の方向感とインフレ期待・金利動向を先読みするための重要な先行指標です。"
+    else:
+        macro_h = f"米10年債 {us10:.2f}%・VIX {vix:.1f} 環境下の米国株ポジション"
+        macro_tag = f"VIX {vix:.1f} / US10Y {us10:.2f}%"
+        macro_b = f"米長期金利（{us10:.3f}%）とボラティリティ（VIX {vix:.1f}）の落ち着き具合を見ながら、押し目で仕込む局面です。"
+
+    # 4. Concrete nextAction with live support-based limit prices
+    sup_1 = None
+    sup_2 = None
+    candidates_ma = sorted([x for x in [sma20, sma50, sma200, ema50_1w] if x is not None], reverse=True)
+    below_mas = [m for m in candidates_ma if m < close * 0.995]
+    if below_mas:
+        sup_1 = below_mas[0]
+        sup_2 = below_mas[1] if len(below_mas) > 1 else below_mas[0] * 0.965
+    else:
+        sup_1 = close * 0.975
+        sup_2 = close * 0.945
+
+    s1_str = fmt_price(sup_1, unit, sym_id)
+    s2_str = fmt_price(sup_2, unit, sym_id)
+
+    if cat == "MACRO" and sym_id not in ("TLT", "IEF", "GOLD", "CPER"):
+        next_action = f"トレード対象ではなくマクロ監視指標。現在値 {p_str}（RSI {rsi_s}）と株式の相関を確認して資金配分を調整してください。"
+    elif rsi is not None and rsi <= 31:
+        next_action = f"現在値 {p_str}（RSI {rsi_s}）は売られすぎ好機。第1弾を現在値〜 {s1_str} で分割買いし、万一の深押し用第2弾を {s2_str} に配置。"
+    elif rsi is not None and rsi >= 70:
+        next_action = f"RSI {rsi_s} と短期過熱圏のため成行の高値追いは厳禁。第1弾の押し目指値を {s1_str}（さらに安全圏 {s2_str}）に置いて待機。"
+    elif sma20 and sma50 and close >= sma20 and close >= sma50:
+        next_action = f"上昇トレンド継続中。急騰日の飛びつきは避け、日足20SMA付近の {s1_str} への押し目を第1指値（深押し {s2_str}）として規律よく待機。"
+    else:
+        next_action = f"サポート帯での底固め・押し目拾い局面。第1弾指値を {s1_str} 付近、岩盤の第2弾指値を {s2_str} 付近に置いて分割エントリー。"
+
+    return {
+        "flow": {"headline": flow_h, "tag": flow_tag, "body": flow_b},
+        "cta": {"headline": cta_h, "tag": cta_tag, "body": cta_b},
+        "macro": {"headline": macro_h, "tag": macro_tag, "body": macro_b},
+    }, next_action
+
+
+def build_top_picks(live_data):
+    """
+    Dynamically ranks the top 5 investment ideas across all watched equities, ETFs & bonds
+    for the '🏆 今買うべき5選' tab on every run.
+    """
+    preferred_core = {"SPYL", "VWRA", "QQQM", "XLP", "XLV", "RSP", "8058", "D05", "O39", "1475", "FLIN", "UAE", "TLT"}
+    scored = []
+
+    for sym_id, meta in SYMBOLS.items():
+        if meta["cat"] != "STOCK" and sym_id != "TLT":
+            continue
+        d = live_data.get(sym_id, {})
+        close = d.get("close")
+        rsi = d.get("RSI")
+        sma20 = d.get("SMA20")
+        sma50 = d.get("SMA50")
+        sma200 = d.get("SMA200")
+        ema50_1w = d.get("EMA50|1W")
+        chg = d.get("change") or 0.0
+        if close is None:
+            continue
+
+        score = 10.0 if sym_id in preferred_core else 0.0
+        reason = ""
+
+        if rsi is not None and rsi <= 32.0:
+            score += 45.0 + (33.0 - rsi) * 2.0
+            reason = f"日足RSI {rsi:.1f} の売られすぎ圏到達。{meta['desc']}を割安ゾーンで分割仕込みする好機。"
+        elif (sma200 and abs(close - sma200) / sma200 <= 0.025) or (ema50_1w and abs(close - ema50_1w) / ema50_1w <= 0.025):
+            sup_v = sma200 if (sma200 and abs(close - sma200) / sma200 <= 0.025) else ema50_1w
+            sup_lbl = "日足200SMA" if (sma200 and abs(close - sma200) / sma200 <= 0.025) else "週足50EMA"
+            score += 36.0
+            reason = f"機関投資家が意識する{sup_lbl}({fmt_price(sup_v, meta['unit'], sym_id)})の岩盤サポート帯に接近（RSI {rsi:.1f}）。" if rsi else f"{sup_lbl}付近のサポートテスト。"
+        elif sma20 and sma50 and close >= sma20 and close >= sma50 and (rsi is None or rsi < 66):
+            score += 28.0 + (66 - (rsi or 55)) * 0.4
+            reason = f"20日線・50日線を上回る綺麗な上昇トレンドかつ過熱感なし（RSI {rsi:.1f} / 直近 {chg:+.2f}%）。" if rsi else "主要移動平均線の上を維持する順張り候補。"
+        elif rsi is not None and 32.0 < rsi <= 46.0:
+            score += 22.0 + (46.0 - rsi)
+            reason = f"RSI {rsi:.1f} までクールダウン進捗。{meta['desc']}の押し目拾い候補。"
+        else:
+            score += 8.0
+            reason = f"{meta['desc']}。直近 {chg:+.2f}%（RSI {rsi:.1f}）で押し目タイミングを監視中。" if rsi else meta["desc"]
+
+        scored.append((score, sym_id, reason))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    ranks = ["🥇 1位", "🥈 2位", "🥉 3位", "🏅 4位", "🎯 5位"]
+    picks = []
+    for idx, (_, sym_id, reason) in enumerate(scored[:5]):
+        picks.append({
+            "id": sym_id,
+            "rank": ranks[idx],
+            "desc": reason
+        })
+    return picks
+
+
 def maybe_enhance_with_gemini(prompt_context):
     """Optional: If GEMINI_API_KEY is configured in GitHub Secrets, generates an ultra-natural LLM narrative."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -472,7 +661,6 @@ def build_dynamic_macro_narrative(live_data, extra_data, us_close, headlines, no
     xlv_chg = live_data.get("XLV", {}).get("change") or 0.0
     flin_chg = live_data.get("FLIN", {}).get("change") or 0.0
 
-    # Filter session-relevant stock movers so stale prior-session markets don't distort the story
     if is_morning:
         session_stocks = [
             (k, v) for k, v in live_data.items()
@@ -498,7 +686,6 @@ def build_dynamic_macro_narrative(live_data, extra_data, us_close, headlines, no
     top_losers = [f"{SYMBOLS[k]['name'].split(' ')[0]}({v['change']:+.1f}%)" for k, v in session_stocks[-2:]]
 
     if is_morning:
-        # Analyze confirmed US Market Close regime
         tech_vs_broad = ndx_chg - rsp_chg
         if spx_chg >= 1.0 and ndx_chg >= 1.2:
             core_title = f"米国株が広範なリスクオン反発（S&P {spx_chg:+.2f}%・NDX {ndx_chg:+.2f}%）× VIX低下で買い戻し優勢"
@@ -549,7 +736,6 @@ def build_dynamic_macro_narrative(live_data, extra_data, us_close, headlines, no
             f"RSI 30前後の売られすぎ圏や200日移動平均線付近にある超低コストコアETF（SPYL/VWRA/QQQM）や高配当バリュー株を指値で規律よく拾うスタンスが有効です。{lse_gap_note}"
         )
     else:
-        # Night edition: Asia close + Europe/LSE live + NY preview
         topix_chg = live_data.get("1475", {}).get("change") or 0.0
         mc_chg = live_data.get("8058", {}).get("change") or 0.0
         dbs_chg = live_data.get("D05", {}).get("change") or 0.0
@@ -569,7 +755,6 @@ def build_dynamic_macro_narrative(live_data, extra_data, us_close, headlines, no
 
     full_body = f"{flow_story}\n\n{bridge_story}"
 
-    # Optional Gemini polish if GEMINI_API_KEY is present in GitHub Secrets
     llm_prompt = (
         f"あなたは機関投資家向けマクロストラテジストです。以下の確定市場データとニュースに基づき、"
         f"個人投資家にも直感的に読める『市場の大きな流れ』のナラティブをJSON形式 "
@@ -591,7 +776,6 @@ def build_dynamic_macro_narrative(live_data, extra_data, us_close, headlines, no
     regime_title = f"【{now_str[:10]} {session_badge}】{core_title}"
     regime_summary = full_body.replace("\n\n", " ")
 
-    # Build the strictly 5 notable highlights ("特筆すべき5点")
     notable_item = select_notable_watch_item(live_data, is_morning)
     if is_morning:
         five_points = [
@@ -681,7 +865,7 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
     html = re.sub(r'vix:\s*"[^"]*"', f'vix: "{vix_str}",\n  us10y: "{us10_str}",\n  jp10y: "{jp10_str}"', html, count=1)
     html = re.sub(r'(us10y:\s*"[^"]*",\s*jp10y:\s*"[^"]*",\s*)+', f'us10y: "{us10_str}",\n  jp10y: "{jp10_str}",\n  ', html)
 
-    # Fixed indentation-agnostic regex so macroOverview updates on EVERY run
+    # Update macroOverview ("市場の大きな流れ")
     macro_raw_json = json.dumps({
         "regimeTitle": narrative["regimeTitle"],
         "regimeSummary": narrative["regimeSummary"],
@@ -696,6 +880,7 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
         flags=re.S
     )
 
+    # Update every symbol including dynamic lenses ("プロの目線") & nextAction & subtitle
     for sym_id, meta in SYMBOLS.items():
         d = live_data.get(sym_id)
         if not d or d.get("close") is None:
@@ -722,8 +907,10 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
         extra_chg = f" • 1M {perf_1m:+.2f}%" if perf_1m is not None else (f" • RSI {rsi:.1f}" if rsi is not None else "")
         vol_tag = f" • 出来高 {vol_ratio:.2f}x" if vol_ratio is not None else ""
         change_str = f"{sign_abs}{abs_str} ({chg_pct:+.2f}%){extra_chg}{vol_tag}"
+        subtitle_str = f"{meta['desc']} • 直近 {chg_pct:+.2f}%" + (f" (RSI {rsi:.1f})" if rsi is not None else "")
 
         s_title, s_pill, s_tone, l_title, l_pill, l_tone, rng_status, rng_pos = evaluate_pro_signal(sym_id, d)
+        lenses_obj, next_action_str = build_symbol_lenses_and_action(sym_id, meta, d, extra_data, live_data, now_str)
 
         low_val = sma200 or ema50_1w or (close * 0.95)
         high_val = sma20 or sma50 or (close * 1.05)
@@ -746,6 +933,7 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
                 end_idx = start_idx + 10 + m_end.start() + 6
                 block = html[start_idx:end_idx]
 
+                block = js_set_field(block, "subtitle", subtitle_str)
                 block = js_set_field(block, "price", price_str)
                 block = js_set_field(block, "change", change_str)
                 block = re.sub(r"(isUp:\s*)(?:true|false)", rf"\1{'true' if chg_pct >= 0 else 'false'}", block, count=1)
@@ -760,6 +948,18 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
                 block = js_set_field(block, "rangeLow", range_low_str)
                 block = js_set_field(block, "rangeMid", range_mid_str)
                 block = js_set_field(block, "rangeHigh", range_high_str)
+
+                # Update lenses ("プロの目線 3大ファクター分析")
+                lenses_json = json.dumps(lenses_obj, ensure_ascii=False, indent=2)
+                lenses_indented = "\n".join("      " + line if i > 0 else line for i, line in enumerate(lenses_json.splitlines()))
+                block = re.sub(
+                    r"lenses:\s*\{.*?\n\s*\},\s*\n\s*nextAction:",
+                    f"lenses: {lenses_indented},\n      nextAction:",
+                    block,
+                    count=1,
+                    flags=re.S
+                )
+                block = js_set_field(block, "nextAction", next_action_str)
 
                 tv_1d = rec_label(d.get("Recommend.All"))
                 tv_1w = rec_label(d.get("Recommend.All|1W"))
@@ -793,19 +993,18 @@ def update_dashboard_html(live_data, extra_data, us_close, narrative, now_str, h
         anchor_rep = rf"\1 cur: {close:.4f}, d5: {d5:.2f}, m1: {m1:.2f}, m3: {m3:.2f}, m6: {m6:.2f}, y1: {y1:.2f}, sma200: {anc_sma:.4f} \2"
         html = re.sub(anchor_pat, anchor_rep, html)
 
+    # Update "🏆 今買うべき5選" (pickIds array)
+    top_picks = build_top_picks(live_data)
+    picks_json = json.dumps(top_picks, ensure_ascii=False, indent=2)
+    picks_indented = "\n".join("        " + line if i > 0 else line for i, line in enumerate(picks_json.splitlines()))
+    html = re.sub(r"const pickIds = \[.*?\];", f"const pickIds = {picks_indented};", html, count=1, flags=re.S)
+
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html)
-    print(f"Successfully updated macro narrative and all dynamic fields in {html_path} at {now_str}")
+    print(f"Successfully updated macro narrative, all 33 symbol lenses/actions, and top 5 picks in {html_path} at {now_str}")
 
 
 def build_line_message(narrative, now_str):
-    """
-    Narrative-first concise LINE push message:
-    1) Session header (confirming US market close date in morning)
-    2) Main '市場の大きな流れ' story
-    3) Strictly 5 notable numerical highlights ('特筆すべき5点')
-    4) Dashboard URL
-    """
     icon = "🌅" if narrative["isMorning"] else "🌙"
     edition = "モーニング市場概観" if narrative["isMorning"] else "ナイト市場概観"
 
