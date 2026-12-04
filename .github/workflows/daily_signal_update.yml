@@ -2,8 +2,10 @@ name: ProFlow 24/7 Market Signal Update & LINE Push
 
 on:
   schedule:
-    - cron: '0 23 * * *'
-    - cron: '0 13 * * *'
+    # 月曜朝〜土曜朝（米国金曜のマーケット終了後）06:23 GMT+8 / 07:23 JST に朝刊を実行
+    - cron: '23 22 * * 0-5'
+    # 月曜夜〜金曜夜 20:17 GMT+8 / 21:17 JST に夜刊を実行（アジア終値・欧州中・NY前）
+    - cron: '17 12 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +26,8 @@ jobs:
       - name: Run ProFlow Signal Analyzer & Send LINE Push
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python line_notifier.py
 
       - name: Commit dashboard data update
@@ -31,10 +35,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if git diff --cached --quiet; then
-            echo "No dashboard changes to commit."
-          else
-            git commit -m "chore: refresh dashboard market data"
-            git push
-          fi
-
+          git diff --staged --quiet || (git commit -m "chore: refresh dashboard market data" && git push)
