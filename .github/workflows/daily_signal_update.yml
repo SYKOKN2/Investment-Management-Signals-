@@ -1,11 +1,6 @@
 name: ProFlow 24/7 Market Signal Update & LINE Push
 
 on:
-  schedule:
-    # 月曜朝〜土曜朝（米国金曜のマーケット終了後）06:23 GMT+8 / 07:23 JST に朝刊を実行
-    - cron: '23 22 * * 0-5'
-    # 月曜夜〜金曜夜 20:17 GMT+8 / 21:17 JST に夜刊を実行（アジア終値・欧州中・NY前）
-    - cron: '17 12 * * 1-5'
   workflow_dispatch:
 
 permissions:
